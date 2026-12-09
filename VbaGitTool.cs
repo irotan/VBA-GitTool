@@ -1,4 +1,4 @@
-// VBA Git 管理ツール 最終完成版 (srcフォルダ自動隠し属性対応・ローカル管理特化版) 2026年12月9日 更新
+﻿// VBA Git 管理ツール 最終完成版 (srcフォルダ自動隠し属性対応・ローカル管理特化版) 2026年12月9日 更新
 // 追加: コミットメモ確認＋日時付与 / 記録者(user.name・email)の初回登録 / Save時のブック世代バックアップ(backupフォルダ)
 // 変更: ブックのバックアップは backup 直下に「ブック名_月.日_時分.拡張子」で保存（Saveの日時＝コミットメモ末尾の日時）
 // 第1段: Save前のExcel保存確認 / 履歴に変更モジュールを表示
@@ -127,6 +127,49 @@ namespace VbaGitTool
             var all = new List<string> { "-c", "core.quotepath=false" };
             all.AddRange(args);
             return RunAsync("git", JoinArgs(all), workDir, silent, 0, outputEncoding);
+        }
+
+        /// <summary>標準出力を生のバイト配列で取得する（UTF-8のパスとShift-JISの本文が混在するdiff用）。</summary>
+        public Task<byte[]> GitBytesAsync(string workDir, params string[] args)
+        {
+            var all = new List<string> { "-c", "core.quotepath=false" };
+            all.AddRange(args);
+            string arguments = JoinArgs(all);
+
+            return Task.Run(() =>
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "git",
+                    Arguments = arguments,
+                    WorkingDirectory = workDir,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                psi.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0";
+
+                try
+                {
+                    using (var proc = new Process { StartInfo = psi })
+                    {
+                        proc.ErrorDataReceived += (s, e) => { };
+                        proc.Start();
+                        proc.BeginErrorReadLine();
+                        using (var ms = new MemoryStream())
+                        {
+                            proc.StandardOutput.BaseStream.CopyTo(ms);
+                            proc.WaitForExit();
+                            return proc.ExitCode == 0 ? ms.ToArray() : null;
+                        }
+                    }
+                }
+                catch
+                {
+                    return null;
+                }
+            });
         }
 
         /// <summary>時間切れつきで git を実行する（認証ウィンドウの放置などで止まらないようにする）。</summary>
@@ -706,12 +749,46 @@ namespace VbaGitTool
             catch { }
         }
 
+        private static string DecodeMixedDiff(byte[] rawBytes)
+        {
+            if (rawBytes == null || rawBytes.Length == 0) return "";
+            Encoding utf8 = Encoding.UTF8;
+            Encoding sjis;
+            try { sjis = Encoding.GetEncoding(932); }
+            catch { sjis = Encoding.Default; }
+
+            var sb = new StringBuilder(rawBytes.Length);
+            int start = 0;
+            while (start < rawBytes.Length)
+            {
+                int nl = Array.IndexOf(rawBytes, (byte)'\n', start);
+                int end = (nl >= 0) ? nl : rawBytes.Length;
+                int len = end - start;
+                if (len > 0 && rawBytes[start + len - 1] == (byte)'\r') len--;
+
+                // diff --git / --- / +++ / Binary files などのヘッダ行は UTF-8、それ以外（VBAコード）は Shift-JIS
+                string headCheck = (len > 0) ? Encoding.ASCII.GetString(rawBytes, start, Math.Min(len, 16)) : "";
+                bool isHeader = headCheck.StartsWith("diff --git ", StringComparison.Ordinal)
+                             || headCheck.StartsWith("--- ", StringComparison.Ordinal)
+                             || headCheck.StartsWith("+++ ", StringComparison.Ordinal)
+                             || headCheck.StartsWith("Binary files ", StringComparison.Ordinal)
+                             || headCheck.StartsWith("rename from ", StringComparison.Ordinal)
+                             || headCheck.StartsWith("rename to ", StringComparison.Ordinal);
+
+                string line = (len > 0) ? (isHeader ? utf8 : sjis).GetString(rawBytes, start, len) : "";
+                sb.AppendLine(line);
+                start = (nl >= 0) ? nl + 1 : rawBytes.Length;
+            }
+            return sb.ToString();
+        }
+
         /// <summary>
         /// 差分HTMLを生成して %TEMP%\VbaGitTool_Diff\ へ保存し、ファイルパスを返す。
         /// 差分ファイルが0件の場合は null を返す。
         /// </summary>
-        public static string BuildAndSave(string projectName, string commitHash, string commitDate, string commitSubject, string tagsText, string rawDiff)
+        public static string BuildAndSave(string projectName, string commitHash, string commitDate, string commitSubject, string tagsText, byte[] rawDiffBytes)
         {
+            string rawDiff = DecodeMixedDiff(rawDiffBytes);
             List<DiffFile> files = ParseUnifiedDiff(rawDiff);
             if (files.Count == 0) return null;
 
@@ -1952,20 +2029,16 @@ namespace VbaGitTool
             var item = GetSelectedHistory();
             if (item == null) return;
 
-            Encoding sjis;
-            try { sjis = Encoding.GetEncoding(932); }
-            catch { sjis = Encoding.Default; }
-
-            var res = await _cmd.GitWithEncodingAsync(dir, true, sjis,
+            byte[] rawBytes = await _cmd.GitBytesAsync(dir,
                 "show", "--format=", "--unified=3", "--no-renames", item.Hash, "--", "src");
 
-            if (!res.Success)
+            if (rawBytes == null)
             {
-                AppendLog("[エラー] 差分の取得に失敗しました: " + res.Error.Trim());
+                AppendLog("[エラー] 差分の取得に失敗しました。");
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(res.Output))
+            if (rawBytes.Length == 0)
             {
                 AppendLog("[案内] 履歴 [" + item.Hash + "] にはVBAコード(src)の変更がありません。");
                 MessageBox.Show(
@@ -1980,7 +2053,7 @@ namespace VbaGitTool
                 : "";
 
             string htmlPath = await Task.Run(() =>
-                DiffHtmlBuilder.BuildAndSave(projectName, item.Hash, item.Date, item.Subject, tagsText, res.Output));
+                DiffHtmlBuilder.BuildAndSave(projectName, item.Hash, item.Date, item.Subject, tagsText, rawBytes));
 
             if (string.IsNullOrEmpty(htmlPath))
             {
