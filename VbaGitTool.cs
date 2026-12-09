@@ -1,10 +1,11 @@
-// VBA Git 管理ツール 最終完成版 (srcフォルダ自動隠し属性対応・ローカル管理特化版)　2026年11月17日 更新
+// VBA Git 管理ツール 最終完成版 (srcフォルダ自動隠し属性対応・ローカル管理特化版) 2026年12月9日 更新
 // 追加: コミットメモ確認＋日時付与 / 記録者(user.name・email)の初回登録 / Save時のブック世代バックアップ(backupフォルダ)
 // 変更: ブックのバックアップは backup 直下に「ブック名_月.日_時分.拡張子」で保存（Saveの日時＝コミットメモ末尾の日時）
 // 第1段: Save前のExcel保存確認 / 履歴に変更モジュールを表示
 // 第2段: タグの強化（日本語の文で付与・一覧に★表示・タグだけ表示・空欄でOKして削除） / 古いコードの一部を取り出す手順をヘルプに追記
 // 第3段: ローカルのリポジトリをGitHubへ初回登録する機能 / GitHub接続先変更 / 「GitHub送信のみ」を廃止 /
 //        「初期設定」を「監視除外設定」へ改名 / グループ3を2段6ボタンに整理（バックアップを開くを移動）
+// 第4段: 履歴一覧のダブルクリックで左右並列（Split）HTML差分をブラウザ表示（Shift-JIS対応・オフライン完結）
 // ビルド例 (C# 5 互換 / .NET Framework 4.x):
 //   csc /target:winexe /out:VbaGitTool.exe VbaGitTool.cs /r:System.Windows.Forms.dll /r:System.Drawing.dll
 
@@ -120,26 +121,39 @@ namespace VbaGitTool
             return RunAsync("git", JoinArgs(all), workDir, silent);
         }
 
+        /// <summary>文字コードを指定して git を実行する（Shift-JISのVBA差分取得用）。</summary>
+        public Task<CmdResult> GitWithEncodingAsync(string workDir, bool silent, Encoding outputEncoding, params string[] args)
+        {
+            var all = new List<string> { "-c", "core.quotepath=false" };
+            all.AddRange(args);
+            return RunAsync("git", JoinArgs(all), workDir, silent, 0, outputEncoding);
+        }
+
         /// <summary>時間切れつきで git を実行する（認証ウィンドウの放置などで止まらないようにする）。</summary>
         public Task<CmdResult> GitWithTimeoutAsync(string workDir, bool silent, int timeoutMs, params string[] args)
         {
             var all = new List<string> { "-c", "core.quotepath=false" };
             all.AddRange(args);
-            return RunAsync("git", JoinArgs(all), workDir, silent, timeoutMs);
+            return RunAsync("git", JoinArgs(all), workDir, silent, timeoutMs, null);
         }
 
         public Task<CmdResult> RunAsync(string fileName, string arguments, string workDir, bool silent)
         {
-            return RunAsync(fileName, arguments, workDir, silent, 0);
+            return RunAsync(fileName, arguments, workDir, silent, 0, null);
+        }
+
+        public Task<CmdResult> RunAsync(string fileName, string arguments, string workDir, bool silent, int timeoutMs)
+        {
+            return RunAsync(fileName, arguments, workDir, silent, timeoutMs, null);
         }
 
         /// <summary>timeoutMs が 0 より大きいとき、その時間を過ぎたら、子プロセスごと終了する。</summary>
-        public Task<CmdResult> RunAsync(string fileName, string arguments, string workDir, bool silent, int timeoutMs)
+        public Task<CmdResult> RunAsync(string fileName, string arguments, string workDir, bool silent, int timeoutMs, Encoding outputEncoding)
         {
             return Task.Run(() =>
             {
                 bool isGit = fileName.Equals("git", StringComparison.OrdinalIgnoreCase);
-                Encoding enc = isGit ? Encoding.UTF8 : Encoding.Default;
+                Encoding enc = outputEncoding ?? (isGit ? Encoding.UTF8 : Encoding.Default);
 
                 var psi = new ProcessStartInfo
                 {
@@ -151,7 +165,7 @@ namespace VbaGitTool
                     RedirectStandardError = true,
                     CreateNoWindow = true,
                     StandardOutputEncoding = enc,
-                    StandardErrorEncoding = enc
+                    StandardErrorEncoding = isGit ? Encoding.UTF8 : Encoding.Default
                 };
                 psi.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0";
 
@@ -478,6 +492,398 @@ namespace VbaGitTool
                 try { if (w.Com != null) Marshal.ReleaseComObject(w.Com); } catch { }
                 w.Com = null;
             }
+        }
+    }
+
+    // =========================================================================
+    // HTML差分ビューア生成（左右並列 Split 表示・完全オフライン完結）
+    // =========================================================================
+    public static class DiffHtmlBuilder
+    {
+        private const int KeepTempDiffFiles = 10;
+        private static readonly Regex DiffHeaderRegex = new Regex(@"^diff --git a/(.+) b/(.+)$", RegexOptions.Compiled);
+        private static readonly Regex HunkHeaderRegex = new Regex(@"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$", RegexOptions.Compiled);
+
+        private class DiffRow
+        {
+            public bool IsHunkHeader;
+            public string HunkText;
+            public int? LeftNo;
+            public string LeftText;
+            public string LeftKind;   // "", "ctx", "del", "empty"
+            public int? RightNo;
+            public string RightText;
+            public string RightKind;  // "", "ctx", "add", "empty"
+        }
+
+        private class DiffFile
+        {
+            public string DisplayPath;
+            public string Status;     // "変更", "追加", "削除"
+            public bool IsBinary;
+            public int AddedCount;
+            public int RemovedCount;
+            public List<DiffRow> Rows = new List<DiffRow>();
+        }
+
+        private static string HtmlEncode(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder(s.Length + 16);
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '&': sb.Append("&amp;"); break;
+                    case '<': sb.Append("&lt;"); break;
+                    case '>': sb.Append("&gt;"); break;
+                    case '"': sb.Append("&quot;"); break;
+                    case '\'': sb.Append("&#39;"); break;
+                    default: sb.Append(c); break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static List<DiffFile> ParseUnifiedDiff(string rawDiff)
+        {
+            var files = new List<DiffFile>();
+            if (string.IsNullOrEmpty(rawDiff)) return files;
+
+            string[] lines = rawDiff.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+            DiffFile current = null;
+            int leftNo = 0;
+            int rightNo = 0;
+            bool inHunk = false;
+
+            var delBuf = new List<KeyValuePair<int, string>>();
+            var addBuf = new List<KeyValuePair<int, string>>();
+
+            Action flushChangeBlock = () =>
+            {
+                if (current == null || (delBuf.Count == 0 && addBuf.Count == 0)) return;
+                int max = Math.Max(delBuf.Count, addBuf.Count);
+                for (int k = 0; k < max; k++)
+                {
+                    var row = new DiffRow();
+                    if (k < delBuf.Count)
+                    {
+                        row.LeftNo = delBuf[k].Key;
+                        row.LeftText = delBuf[k].Value;
+                        row.LeftKind = "del";
+                    }
+                    else
+                    {
+                        row.LeftNo = null;
+                        row.LeftText = "";
+                        row.LeftKind = "empty";
+                    }
+
+                    if (k < addBuf.Count)
+                    {
+                        row.RightNo = addBuf[k].Key;
+                        row.RightText = addBuf[k].Value;
+                        row.RightKind = "add";
+                    }
+                    else
+                    {
+                        row.RightNo = null;
+                        row.RightText = "";
+                        row.RightKind = "empty";
+                    }
+                    current.Rows.Add(row);
+                }
+                delBuf.Clear();
+                addBuf.Clear();
+            };
+
+            foreach (string rawLine in lines)
+            {
+                Match mh = DiffHeaderRegex.Match(rawLine);
+                if (mh.Success)
+                {
+                    flushChangeBlock();
+                    string path = mh.Groups[2].Value;
+                    if (path.StartsWith("src/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        path = path.Substring(4);
+                    }
+                    current = new DiffFile
+                    {
+                        DisplayPath = path,
+                        Status = "変更"
+                    };
+                    files.Add(current);
+                    inHunk = false;
+                    continue;
+                }
+
+                if (current == null) continue;
+
+                if (!inHunk)
+                {
+                    if (rawLine.StartsWith("new file mode", StringComparison.Ordinal))
+                    {
+                        current.Status = "追加";
+                        continue;
+                    }
+                    if (rawLine.StartsWith("deleted file mode", StringComparison.Ordinal))
+                    {
+                        current.Status = "削除";
+                        continue;
+                    }
+                    if (rawLine.StartsWith("Binary files ", StringComparison.Ordinal) || rawLine.StartsWith("GIT binary patch", StringComparison.Ordinal))
+                    {
+                        current.IsBinary = true;
+                        continue;
+                    }
+                }
+
+                Match mk = HunkHeaderRegex.Match(rawLine);
+                if (mk.Success)
+                {
+                    flushChangeBlock();
+                    int.TryParse(mk.Groups[1].Value, out leftNo);
+                    int.TryParse(mk.Groups[2].Value, out rightNo);
+                    inHunk = true;
+                    current.Rows.Add(new DiffRow
+                    {
+                        IsHunkHeader = true,
+                        HunkText = rawLine
+                    });
+                    continue;
+                }
+
+                if (!inHunk) continue;
+
+                if (rawLine.StartsWith("-", StringComparison.Ordinal))
+                {
+                    delBuf.Add(new KeyValuePair<int, string>(leftNo++, rawLine.Substring(1)));
+                    current.RemovedCount++;
+                }
+                else if (rawLine.StartsWith("+", StringComparison.Ordinal))
+                {
+                    addBuf.Add(new KeyValuePair<int, string>(rightNo++, rawLine.Substring(1)));
+                    current.AddedCount++;
+                }
+                else if (rawLine.StartsWith(" ", StringComparison.Ordinal))
+                {
+                    flushChangeBlock();
+                    string txt = rawLine.Substring(1);
+                    current.Rows.Add(new DiffRow
+                    {
+                        LeftNo = leftNo++,
+                        LeftText = txt,
+                        LeftKind = "ctx",
+                        RightNo = rightNo++,
+                        RightText = txt,
+                        RightKind = "ctx"
+                    });
+                }
+                else if (rawLine.StartsWith("\\ No newline", StringComparison.Ordinal))
+                {
+                    // 末尾改行なしマーカーは無視
+                }
+            }
+
+            flushChangeBlock();
+            return files;
+        }
+
+        private static void PruneTempFiles(string tempDir)
+        {
+            try
+            {
+                var files = Directory.GetFiles(tempDir, "diff_*.html")
+                    .Select(f => new FileInfo(f))
+                    .OrderByDescending(fi => fi.LastWriteTimeUtc)
+                    .Skip(KeepTempDiffFiles);
+                foreach (FileInfo fi in files)
+                {
+                    try { fi.Delete(); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 差分HTMLを生成して %TEMP%\VbaGitTool_Diff\ へ保存し、ファイルパスを返す。
+        /// 差分ファイルが0件の場合は null を返す。
+        /// </summary>
+        public static string BuildAndSave(string projectName, string commitHash, string commitDate, string commitSubject, string tagsText, string rawDiff)
+        {
+            List<DiffFile> files = ParseUnifiedDiff(rawDiff);
+            if (files.Count == 0) return null;
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "VbaGitTool_Diff");
+            Directory.CreateDirectory(tempDir);
+
+            int totalAdd = files.Sum(f => f.AddedCount);
+            int totalDel = files.Sum(f => f.RemovedCount);
+
+            var sb = new StringBuilder(32768);
+            sb.AppendLine("<!DOCTYPE html>");
+            sb.AppendLine("<html lang=\"ja\">");
+            sb.AppendLine("<head>");
+            sb.AppendLine("<meta charset=\"UTF-8\">");
+            sb.AppendLine("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">");
+            sb.AppendLine("<title>差分表示 [" + HtmlEncode(commitHash) + "] - " + HtmlEncode(projectName) + "</title>");
+            sb.AppendLine("<style>");
+            sb.AppendLine("  * { box-sizing: border-box; }");
+            sb.AppendLine("  body { margin: 0; font-family: 'Yu Gothic UI', 'Meiryo', sans-serif; background: #f6f8fa; color: #1f2328; font-size: 14px; }");
+            sb.AppendLine("  header { position: sticky; top: 0; z-index: 10; background: #ffffff; border-bottom: 1px solid #d0d7de; padding: 14px 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }");
+            sb.AppendLine("  .hdr-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }");
+            sb.AppendLine("  .title { font-size: 16px; font-weight: bold; }");
+            sb.AppendLine("  .hash { font-family: Consolas, monospace; background: #ddf4ff; color: #0969da; padding: 2px 7px; border-radius: 4px; font-size: 13px; margin-right: 8px; }");
+            sb.AppendLine("  .meta { margin-top: 6px; color: #57606a; font-size: 13px; }");
+            sb.AppendLine("  .tag-badge { display: inline-block; background: #fff8c5; color: #9a6700; border: 1px solid #d4a72c; border-radius: 12px; padding: 1px 9px; font-size: 12px; font-weight: bold; margin-left: 8px; }");
+            sb.AppendLine("  .btn-group button { background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 6px; padding: 5px 12px; cursor: pointer; font-size: 12px; margin-left: 6px; font-family: inherit; }");
+            sb.AppendLine("  .btn-group button:hover { background: #eaeef2; }");
+            sb.AppendLine("  main { max-width: 1600px; margin: 16px auto 40px; padding: 0 16px; }");
+            sb.AppendLine("  .toc { background: #ffffff; border: 1px solid #d0d7de; border-radius: 6px; padding: 12px 16px; margin-bottom: 16px; }");
+            sb.AppendLine("  .toc-title { font-weight: bold; margin-bottom: 8px; font-size: 13px; color: #57606a; }");
+            sb.AppendLine("  .toc-list { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; margin: 0; padding: 0; }");
+            sb.AppendLine("  .toc-list a { display: inline-flex; align-items: center; gap: 6px; text-decoration: none; color: #0969da; background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 6px; padding: 4px 10px; font-size: 12.5px; }");
+            sb.AppendLine("  .toc-list a:hover { background: #ddf4ff; border-color: #54aeff; }");
+            sb.AppendLine("  .stat-add { color: #1a7f37; font-weight: bold; font-family: Consolas, monospace; }");
+            sb.AppendLine("  .stat-del { color: #cf222e; font-weight: bold; font-family: Consolas, monospace; }");
+            sb.AppendLine("  .badge { font-size: 11px; padding: 1px 6px; border-radius: 4px; font-weight: bold; }");
+            sb.AppendLine("  .b-add { background: #dafbe1; color: #116329; }");
+            sb.AppendLine("  .b-del { background: #ffebe9; color: #82071e; }");
+            sb.AppendLine("  .b-mod { background: #ddf4ff; color: #0550ae; }");
+            sb.AppendLine("  .b-bin { background: #eaeef2; color: #57606a; }");
+            sb.AppendLine("  details.file-card { background: #ffffff; border: 1px solid #d0d7de; border-radius: 6px; margin-bottom: 16px; overflow: hidden; }");
+            sb.AppendLine("  details.file-card > summary { list-style: none; cursor: pointer; background: #f6f8fa; padding: 9px 14px; border-bottom: 1px solid #d0d7de; display: flex; align-items: center; justify-content: space-between; font-weight: bold; user-select: none; }");
+            sb.AppendLine("  details.file-card > summary::-webkit-details-marker { display: none; }");
+            sb.AppendLine("  details.file-card:not([open]) > summary { border-bottom: none; }");
+            sb.AppendLine("  .file-name { font-family: Consolas, 'Yu Gothic UI', monospace; font-size: 13.5px; }");
+            sb.AppendLine("  .binary-note { padding: 14px 18px; color: #57606a; font-style: italic; }");
+            sb.AppendLine("  .diff-wrap { overflow-x: auto; }");
+            sb.AppendLine("  table.diff { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: Consolas, 'MS Gothic', monospace; font-size: 12.5px; line-height: 1.5; }");
+            sb.AppendLine("  table.diff col.ln { width: 48px; }");
+            sb.AppendLine("  table.diff col.code { width: calc(50% - 48px); }");
+            sb.AppendLine("  table.diff td { padding: 1px 8px; vertical-align: top; border-right: 1px solid #eaeef2; }");
+            sb.AppendLine("  table.diff td.ln { text-align: right; color: #6e7781; background: #f6f8fa; user-select: none; padding-right: 8px; border-right: 1px solid #d0d7de; }");
+            sb.AppendLine("  table.diff td.code { white-space: pre-wrap; word-break: break-all; }");
+            sb.AppendLine("  table.diff td.mid { border-right: 2px solid #d0d7de; }");
+            sb.AppendLine("  table.diff tr.hunk td { background: #ddf4ff; color: #0550ae; padding: 4px 10px; border-top: 1px solid #d0d7de; border-bottom: 1px solid #d0d7de; font-size: 12px; }");
+            sb.AppendLine("  td.del { background: #ffebe9; }");
+            sb.AppendLine("  td.ln-del { background: #ffd7d5; color: #82071e; }");
+            sb.AppendLine("  td.add { background: #e6ffec; }");
+            sb.AppendLine("  td.ln-add { background: #ccffd8; color: #116329; }");
+            sb.AppendLine("  td.empty { background: #f6f8fa; }");
+            sb.AppendLine("  .side-hdr th { background: #f6f8fa; color: #57606a; font-size: 11.5px; font-weight: normal; text-align: left; padding: 4px 10px; border-bottom: 1px solid #d0d7de; }");
+            sb.AppendLine("  .side-hdr th.mid { border-right: 2px solid #d0d7de; }");
+            sb.AppendLine("</style>");
+            sb.AppendLine("</head>");
+            sb.AppendLine("<body>");
+
+            // ヘッダー
+            sb.AppendLine("<header>");
+            sb.AppendLine("  <div class=\"hdr-top\">");
+            sb.AppendLine("    <div class=\"title\"><span class=\"hash\">" + HtmlEncode(commitHash) + "</span>" + HtmlEncode(commitSubject) +
+                (string.IsNullOrEmpty(tagsText) ? "" : "<span class=\"tag-badge\">★ " + HtmlEncode(tagsText) + "</span>") + "</div>");
+            sb.AppendLine("    <div class=\"btn-group\">");
+            sb.AppendLine("      <button type=\"button\" onclick=\"toggleAll(true)\">すべて開く</button>");
+            sb.AppendLine("      <button type=\"button\" onclick=\"toggleAll(false)\">すべて閉じる</button>");
+            sb.AppendLine("    </div>");
+            sb.AppendLine("  </div>");
+            sb.AppendLine("  <div class=\"meta\">プロジェクト: <strong>" + HtmlEncode(projectName) + "</strong> ｜ 日付: " + HtmlEncode(commitDate) +
+                " ｜ 変更ファイル: " + files.Count + "件 （<span class=\"stat-add\">+" + totalAdd + "</span> / <span class=\"stat-del\">-" + totalDel + "</span>）</div>");
+            sb.AppendLine("</header>");
+
+            sb.AppendLine("<main>");
+
+            // 目次
+            sb.AppendLine("  <div class=\"toc\">");
+            sb.AppendLine("    <div class=\"toc-title\">変更されたモジュール一覧（クリックでジャンプ）</div>");
+            sb.AppendLine("    <ul class=\"toc-list\">");
+            for (int i = 0; i < files.Count; i++)
+            {
+                DiffFile f = files[i];
+                string badgeClass = f.IsBinary ? "b-bin" : (f.Status == "追加" ? "b-add" : (f.Status == "削除" ? "b-del" : "b-mod"));
+                string badgeLabel = f.IsBinary ? "バイナリ" : f.Status;
+                string stat = f.IsBinary
+                    ? ""
+                    : " <span class=\"stat-add\">+" + f.AddedCount + "</span> <span class=\"stat-del\">-" + f.RemovedCount + "</span>";
+                sb.AppendLine("      <li><a href=\"#file-" + i + "\"><span class=\"badge " + badgeClass + "\">" + badgeLabel + "</span>" + HtmlEncode(f.DisplayPath) + stat + "</a></li>");
+            }
+            sb.AppendLine("    </ul>");
+            sb.AppendLine("  </div>");
+
+            // 各ファイルの差分カード
+            for (int i = 0; i < files.Count; i++)
+            {
+                DiffFile f = files[i];
+                string badgeClass = f.IsBinary ? "b-bin" : (f.Status == "追加" ? "b-add" : (f.Status == "削除" ? "b-del" : "b-mod"));
+                string badgeLabel = f.IsBinary ? "バイナリ" : f.Status;
+                string stat = f.IsBinary
+                    ? "<span class=\"badge b-bin\">バイナリ</span>"
+                    : "<span class=\"stat-add\">+" + f.AddedCount + "</span> / <span class=\"stat-del\">-" + f.RemovedCount + "</span>";
+
+                sb.AppendLine("  <details class=\"file-card\" open id=\"file-" + i + "\">");
+                sb.AppendLine("    <summary><span class=\"file-name\"><span class=\"badge " + badgeClass + "\">" + badgeLabel + "</span> " + HtmlEncode(f.DisplayPath) + "</span><span>" + stat + "</span></summary>");
+
+                if (f.IsBinary)
+                {
+                    sb.AppendLine("    <div class=\"binary-note\">バイナリファイル（フォームのデザイン情報 .frx 等）のため、テキスト差分は省略されました。</div>");
+                }
+                else
+                {
+                    sb.AppendLine("    <div class=\"diff-wrap\">");
+                    sb.AppendLine("      <table class=\"diff\">");
+                    sb.AppendLine("        <colgroup><col class=\"ln\"><col class=\"code\"><col class=\"ln\"><col class=\"code\"></colgroup>");
+                    sb.AppendLine("        <thead><tr class=\"side-hdr\"><th colspan=\"2\" class=\"mid\">変更前（1つ前の状態）</th><th colspan=\"2\">変更後（このSaveの状態）</th></tr></thead>");
+                    sb.AppendLine("        <tbody>");
+
+                    foreach (DiffRow row in f.Rows)
+                    {
+                        if (row.IsHunkHeader)
+                        {
+                            sb.AppendLine("          <tr class=\"hunk\"><td colspan=\"4\">" + HtmlEncode(row.HunkText) + "</td></tr>");
+                            continue;
+                        }
+
+                        string lLnCls = row.LeftKind == "del" ? "ln ln-del" : (row.LeftKind == "empty" ? "ln empty" : "ln");
+                        string lCodeCls = row.LeftKind == "del" ? "code del mid" : (row.LeftKind == "empty" ? "code empty mid" : "code mid");
+                        string rLnCls = row.RightKind == "add" ? "ln ln-add" : (row.RightKind == "empty" ? "ln empty" : "ln");
+                        string rCodeCls = row.RightKind == "add" ? "code add" : (row.RightKind == "empty" ? "code empty" : "code");
+
+                        string lNum = row.LeftNo.HasValue ? row.LeftNo.Value.ToString(CultureInfo.InvariantCulture) : "";
+                        string rNum = row.RightNo.HasValue ? row.RightNo.Value.ToString(CultureInfo.InvariantCulture) : "";
+
+                        sb.Append("          <tr>");
+                        sb.Append("<td class=\"").Append(lLnCls).Append("\">").Append(lNum).Append("</td>");
+                        sb.Append("<td class=\"").Append(lCodeCls).Append("\">").Append(HtmlEncode(row.LeftText)).Append("</td>");
+                        sb.Append("<td class=\"").Append(rLnCls).Append("\">").Append(rNum).Append("</td>");
+                        sb.Append("<td class=\"").Append(rCodeCls).Append("\">").Append(HtmlEncode(row.RightText)).Append("</td>");
+                        sb.AppendLine("</tr>");
+                    }
+
+                    sb.AppendLine("        </tbody>");
+                    sb.AppendLine("      </table>");
+                    sb.AppendLine("    </div>");
+                }
+                sb.AppendLine("  </details>");
+            }
+
+            sb.AppendLine("</main>");
+            sb.AppendLine("<script>");
+            sb.AppendLine("  function toggleAll(open) {");
+            sb.AppendLine("    var list = document.querySelectorAll('details.file-card');");
+            sb.AppendLine("    for (var i = 0; i < list.length; i++) { list[i].open = open; }");
+            sb.AppendLine("  }");
+            sb.AppendLine("</script>");
+            sb.AppendLine("</body>");
+            sb.AppendLine("</html>");
+
+            string safeHash = Regex.Replace(commitHash ?? "diff", "[^0-9a-zA-Z_-]", "");
+            string fileName = "diff_" + safeHash + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".html";
+            string outPath = Path.Combine(tempDir, fileName);
+            File.WriteAllText(outPath, sb.ToString(), new UTF8Encoding(true));
+
+            PruneTempFiles(tempDir);
+            return outPath;
         }
     }
 
@@ -924,6 +1330,8 @@ namespace VbaGitTool
         private class HistoryItem
         {
             public string Hash;
+            public string Date;
+            public string Subject;
             public string Display;
             public string Detail;
             public List<TagEntry> Tags;
@@ -1012,8 +1420,8 @@ namespace VbaGitTool
             int fh = this.Font.Height;
             int initW = Math.Max(1000, fh * 56);
             float dpiY;
-	　　using (Graphics gScr = Graphics.FromHwnd(IntPtr.Zero)) { dpiY = gScr.DpiY; }
-	　　int initH = Math.Max(780, fh * 43) - (int)(dpiY / 2.54f * 2.0f);   // 2.0f が「2cm」。この数字で調整できます
+            using (Graphics gScr = Graphics.FromHwnd(IntPtr.Zero)) { dpiY = gScr.DpiY; }
+            int initH = Math.Max(780, fh * 43) - (int)(dpiY / 2.54f * 2.0f);   // 2.0f が「2cm」。この数字で調整できます
 
             Rectangle workArea = Screen.PrimaryScreen.WorkingArea;
             if (initW > workArea.Width - 20) initW = workArea.Width - 20;
@@ -1059,7 +1467,7 @@ namespace VbaGitTool
             lblHist = new Label { Text = "過去の履歴・タグ一覧（選択して復元 or タグ付け）:", AutoSize = true };
             lblHistNote = new Label
             {
-                Text = "※履歴を選択すると、その時に変更になったモジュール名がボックスの下に表示されます。",
+                Text = "※行を選択すると変更モジュールが下に表示されます。ダブルクリックで差分をブラウザ表示します。",
                 AutoSize = false,
                 AutoEllipsis = true,
                 Font = new Font("Yu Gothic UI", 8.5f, FontStyle.Regular),
@@ -1076,6 +1484,7 @@ namespace VbaGitTool
 
             lstHistory = new ListBox { Font = new Font("Consolas", 9.5f), HorizontalScrollbar = true, IntegralHeight = false };
             lstHistory.SelectedIndexChanged += (s, e) => UpdateHistoryDetail();
+            lstHistory.DoubleClick += async (s, e) => await RunOperationAsync(() => ExecuteShowDiffAsync());
             lblHistDetail = new Label { AutoSize = false, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, ForeColor = Color.FromArgb(70, 70, 70) };
 
             btnRestoreLocal = CreateStyledButton("選択した履歴へ復元 (ローカル)", BgBlue, FgBlue, true);
@@ -1535,6 +1944,63 @@ namespace VbaGitTool
         }
 
         // ---------------------------------------------------------------------
+        // 差分表示（ダブルクリック → 一時HTML生成 → 既定のブラウザで開く）
+        // ---------------------------------------------------------------------
+        private async Task ExecuteShowDiffAsync()
+        {
+            string dir = _targetDir;
+            var item = GetSelectedHistory();
+            if (item == null) return;
+
+            Encoding sjis;
+            try { sjis = Encoding.GetEncoding(932); }
+            catch { sjis = Encoding.Default; }
+
+            var res = await _cmd.GitWithEncodingAsync(dir, true, sjis,
+                "show", "--format=", "--unified=3", "--no-renames", item.Hash, "--", "src");
+
+            if (!res.Success)
+            {
+                AppendLog("[エラー] 差分の取得に失敗しました: " + res.Error.Trim());
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(res.Output))
+            {
+                AppendLog("[案内] 履歴 [" + item.Hash + "] にはVBAコード(src)の変更がありません。");
+                MessageBox.Show(
+                    "この履歴にはVBAコード（src）の変更がないため、差分は表示されません。\n（.gitignore など設定ファイルの変更のみです）",
+                    "VBAコードの変更なし", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string projectName = Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            string tagsText = (item.Tags != null && item.Tags.Count > 0)
+                ? string.Join(" / ", item.Tags.Select(t => t.Label).ToArray())
+                : "";
+
+            string htmlPath = await Task.Run(() =>
+                DiffHtmlBuilder.BuildAndSave(projectName, item.Hash, item.Date, item.Subject, tagsText, res.Output));
+
+            if (string.IsNullOrEmpty(htmlPath))
+            {
+                AppendLog("[案内] 表示できる差分がありませんでした。");
+                return;
+            }
+
+            try
+            {
+                Process.Start(new ProcessStartInfo { FileName = htmlPath, UseShellExecute = true });
+                AppendLog("・差分をブラウザで開きました: [" + item.Hash + "] " + item.Subject);
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[エラー] ブラウザを起動できませんでした: " + ex.Message);
+                MessageBox.Show("ブラウザを起動できませんでした:\n" + ex.Message, "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        // ---------------------------------------------------------------------
         // 安全装置 / vbac (実行前後に src の隠し属性を自動制御)
         // ---------------------------------------------------------------------
         private bool IsExcelOpenInBin(string dir)
@@ -1747,7 +2213,7 @@ namespace VbaGitTool
                 var lblNote = new Label
                 {
                     Text = "※空欄のままにすると、仮のアドレス（noreply@local）が記録されます。\n" +
-                           "　GitHubで自分の履歴として表示させたい場合は、GitHubに登録している実際のメールアドレスを入力してください。",
+                           " GitHubで自分の履歴として表示させたい場合は、GitHubに登録している実際のメールアドレスを入力してください。",
                     AutoSize = true,
                     MaximumSize = new Size(labelMax, 0),
                     ForeColor = Color.FromArgb(90, 90, 90),
@@ -2061,10 +2527,10 @@ namespace VbaGitTool
 
             var confirm = MessageBox.Show(
                 "現在のブランチ「" + _branch + "」の履歴（" + count + "件）を、次のGitHubリポジトリへ送信します。\n\n" +
-                "　" + url + "\n\n" +
+                " " + url + "\n\n" +
                 "【確認してください】\n" +
                 "・手元で作った履歴をGitHubへ上げる場合、GitHub側は、README・.gitignore・ライセンスを追加していない空のリポジトリであること\n" +
-                "　（追加していると、送信できません）\n" +
+                " （追加していると、送信できません）\n" +
                 "・リポジトリが「Public（公開）」の場合、履歴と記録者の名前が、誰でも見られる状態になります\n" +
                 "・会社のコードを外部サービスへ送ってよいか、社内のルールを確認してください\n" +
                 "・サインイン用のウィンドウやブラウザが開くことがあります（2分以内に完了してください）\n\n" +
@@ -2110,7 +2576,7 @@ namespace VbaGitTool
                     EmptyRepoGuide + "\n" +
                     "作り直してから、もう一度お試しください。\n\n" +
                     "※手元で作った履歴をGitHubへ上げる場合は、GitHub側を空にします。\n" +
-                    "　（GitHubから始める「新規クローン」のときは、READMEなどがあってもかまいません）",
+                    " （GitHubから始める「新規クローン」のときは、READMEなどがあってもかまいません）",
                     "GitHub側が空ではありません", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -2160,7 +2626,7 @@ namespace VbaGitTool
                 "新しい接続先のURLを貼り付けてください。\n" +
                 "（リポジトリの名前を変えたとき、別のアカウントや組織へ移したときなどに使います）\n\n" +
                 "※新しい接続先は、空のリポジトリ（README・.gitignore・ライセンスを追加していないもの）、\n" +
-                "　または、今の履歴の続きが入っているものにしてください。",
+                " または、今の履歴の続きが入っているものにしてください。",
                 "");
             if (string.IsNullOrWhiteSpace(url)) return;
             url = url.Trim();
@@ -2178,8 +2644,8 @@ namespace VbaGitTool
 
             var confirm = MessageBox.Show(
                 "今後のGitHubへの送信先を、次のように変更します。\n\n" +
-                "　現在: " + oldUrl + "\n" +
-                "　変更後: " + url + "\n\n" +
+                " 現在: " + oldUrl + "\n" +
+                " 変更後: " + url + "\n\n" +
                 "・変更後の接続先を確認してから、現在のブランチ「" + _branch + "」の履歴を送信します。\n" +
                 "・古い接続先にあるデータは、そのまま残ります。\n" +
                 "・サインイン用のウィンドウやブラウザが開くことがあります（2分以内に完了してください）。\n\n" +
@@ -2252,7 +2718,7 @@ namespace VbaGitTool
                         "・新しい接続先として、空のリポジトリを作ってください。\n" +
                         EmptyRepoGuide + "\n" +
                         "・同じリポジトリの名前変更などで、GitHub側に手元にない新しい履歴がある場合は、\n" +
-                        "　先に [Pull] で取得してから、もう一度お試しください。",
+                        " 先に [Pull] で取得してから、もう一度お試しください。",
                         "接続先を変更できません", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
@@ -2480,7 +2946,7 @@ namespace VbaGitTool
                 return;
             }
 
-            string list = string.Join("\n", tags.Select(t => "　★ " + t.Label).ToArray());
+            string list = string.Join("\n", tags.Select(t => " ★ " + t.Label).ToArray());
             string remoteNote = _hasRemote ? "\nGitHubへ送信済みのタグは、GitHub側からも削除します。" : "";
             var answer = MessageBox.Show(
                 "選択した履歴 [" + item.Hash + "] の、次のタグを削除します。\n\n" + list + "\n\n" +
@@ -2864,12 +3330,20 @@ namespace VbaGitTool
                     {
                         string[] labels = entries.Select(t => t.Label).ToArray();
                         marks = string.Join(" ", labels.Select(l => "★ " + l).ToArray()) + "  ";
-                        detail = "タグ: " + string.Join(" / ", labels) + "　｜　" + detail;
+                        detail = "タグ: " + string.Join(" / ", labels) + " ｜ " + detail;
                     }
 
                     string deco = FilterDecoration(p[2]);
                     string display = p[0] + "  " + p[1] + "  " + marks + (deco.Length > 0 ? deco + " " : "") + p[3] + "  " + shortText;
-                    lstHistory.Items.Add(new HistoryItem { Hash = p[0], Display = display, Detail = detail, Tags = entries });
+                    lstHistory.Items.Add(new HistoryItem
+                    {
+                        Hash = p[0],
+                        Date = p[1],
+                        Subject = p[3],
+                        Display = display,
+                        Detail = detail,
+                        Tags = entries
+                    });
                 }
             }
             UpdateHistoryDetail();
@@ -2998,7 +3472,7 @@ namespace VbaGitTool
             string text;
             if (it != null) text = it.Detail;
             else if (lstHistory.Items.Count == 0 && chkTagOnly.Checked) text = "タグを付けた履歴はまだありません。";
-            else text = "履歴の行を選ぶと、変更されたモジュール名がここに表示されます。";
+            else text = "履歴の行を選ぶと、変更されたモジュール名がここに表示されます（ダブルクリックで差分をブラウザ表示）。";
             lblHistDetail.Text = text;
             _tip.SetToolTip(lblHistDetail, text);
         }
@@ -3025,7 +3499,7 @@ namespace VbaGitTool
 
                 if (unreadable.Count > 0)
                 {
-                    string names = string.Join("\n", unreadable.Select(w => "　・" + w.Name).ToArray());
+                    string names = string.Join("\n", unreadable.Select(w => " ・" + w.Name).ToArray());
                     var r = MessageBox.Show(
                         "Excelが入力中、またはメッセージを表示中のため、次のブックに保存していない変更があるか確認できません。\n\n" +
                         names + "\n\n" +
@@ -3033,7 +3507,7 @@ namespace VbaGitTool
                         "もう一度 Save してください。\n\n" +
                         "確認せずに、このまま Save を続けますか？\n" +
                         "（Excelに保存していない変更があっても、記録されません）\n\n" +
-                        "[はい]　このまま続ける　　[いいえ]　中止してExcelに戻る",
+                        "[はい] このまま続ける  [いいえ] 中止してExcelに戻る",
                         "Excelの状態を確認できません",
                         MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
                     if (r != DialogResult.Yes)
@@ -3045,13 +3519,13 @@ namespace VbaGitTool
 
                 if (dirty.Count > 0)
                 {
-                    string names = string.Join("\n", dirty.Select(w => "　・" + w.Name).ToArray());
+                    string names = string.Join("\n", dirty.Select(w => " ・" + w.Name).ToArray());
                     var r = MessageBox.Show(
                         "次のExcelブックに、保存していない変更があります。\n\n" + names + "\n\n" +
                         "Save の前に、ツールから上書き保存しますか？\n\n" +
-                        "[はい]　保存してから Save を続ける\n" +
-                        "[いいえ]　保存せず、今ディスクにある状態で Save を続ける\n" +
-                        "[キャンセル]　Save を中止する\n\n" +
+                        "[はい] 保存してから Save を続ける\n" +
+                        "[いいえ] 保存せず、今ディスクにある状態で Save を続ける\n" +
+                        "[キャンセル] Save を中止する\n\n" +
                         "※試しに書き換えただけの内容が残っている場合は、「いいえ」か「キャンセル」を選んでください。\n" +
                         "※何も編集していないのに表示される場合は、ブック内の再計算される関数（NOW など）が原因のことがあります。",
                         "Excelに保存していない変更があります",
@@ -3335,6 +3809,9 @@ namespace VbaGitTool
                 "※復元・Pullの実行前に、現在の src と bin の内容が\r\n" +
                 "  「backup\\restore_日時」へ自動退避されます（直近10回分を保持）。\r\n" +
                 "  万一おかしくなった場合は、そこから手動で戻せます。\r\n\r\n" +
+                "■ 過去の履歴で「具体的にどの行を変えたか」を確認したい時（差分表示）\r\n" +
+                "  「過去の履歴一覧」の行をダブルクリックすると、そのSaveで変更されたVBAコードの差分が、\r\n" +
+                "  左右に並んだ見やすい画面で既定のブラウザに開きます（ローカル専用でも利用できます）。\r\n\r\n" +
                 "■ パターンA：昨日や先週など、特定の履歴・タグ時点に戻したい（最も使う復元）\r\n" +
                 "  1.「過去の履歴一覧」から戻りたい行をクリックして選択します（タグを付けた行は「★ 文」と表示されます）。\r\n" +
                 "     （行を選ぶと、一覧の下に「そのSaveで変わったモジュール」が表示されます。\r\n" +
@@ -3404,6 +3881,9 @@ namespace VbaGitTool
                 "  重要な節目の履歴に、日本語の文で目印（タグ）を付けます。一覧では「★ 文」と表示されます。\r\n" +
                 "  [タグだけ表示] にチェックすると、タグを付けた履歴だけを、古いものも含めて全部表示します。\r\n" +
                 "  タグを削除するときは、[選択履歴にタグ付与] を押して、入力欄を空欄のまま [OK] を押します。\r\n\r\n" +
+                "・履歴一覧のダブルクリック（差分表示）\r\n" +
+                "  行をダブルクリックすると、そのSaveで変更されたVBAコードの差分を左右並列（Split表示）で\r\n" +
+                "  既定のブラウザに開きます（ローカル専用でも利用できます）。\r\n\r\n" +
                 "・Excelブックのバックアップを開く\r\n" +
                 "  Save時のブック本体のコピー（ブック名_月.日_時分.xlsm など）と、復元・Pull前の退避\r\n" +
                 "  （restore_日時 フォルダ）を保存した backup フォルダを開きます。\r\n" +
